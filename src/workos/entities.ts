@@ -149,6 +149,9 @@ export interface WorkOSExternalAuthSession extends Entity {
   completed_at: string | null;
   redeemed_at: string | null;
   user_id: string | null;
+  organization_id: string | null;
+  code_challenge: string | null;
+  code_challenge_method: string | null;
 }
 
 export interface WorkOSAuthorizationCode extends Entity {

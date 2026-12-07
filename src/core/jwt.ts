@@ -78,6 +78,8 @@ interface SignOptions {
    * AuthKit discovery document describes.
    */
   issuerClientId?: string;
+  /** Whole `iss` to use instead, for tokens a separate issuer mints (the AuthKit OAuth server). */
+  issuer?: string;
   /**
    * JOSE header `typ`. Defaults to `JWT`; agent access tokens use RFC 9068's `at+jwt`, as
    * production does.
@@ -213,7 +215,7 @@ export class JWTManager {
       // reserved claims below are off-limits, so a template may deliberately restate `role`,
       // `permissions`, or `org_id`.
       ...templateClaims,
-      iss: options?.issuerClientId ? this.authKitIssuer(options.issuerClientId) : this.issuer,
+      iss: options?.issuer ?? (options?.issuerClientId ? this.authKitIssuer(options.issuerClientId) : this.issuer),
       iat: now,
       exp: now + expiresIn,
     };

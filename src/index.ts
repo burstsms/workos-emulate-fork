@@ -81,6 +81,14 @@ export interface EmulatorOptions {
    */
   allowedRedirectHosts?: string[];
   /**
+   * Public base URL of the AuthKit OAuth server: the `issuer` and endpoints
+   * `/.well-known/oauth-authorization-server` advertises, the `iss` of the access tokens an
+   * authorization-code exchange returns, and the base of the Standalone Connect completion
+   * redirect. Set it when the browser and MCP clients reach the emulator on another host than the
+   * services that call its API. Defaults to the emulator's own URL.
+   */
+  authkitDomain?: string;
+  /**
    * Serve login pages from the authorize endpoints instead of redirecting straight back with a
    * code, for browser-driven tests. `true` serves the email-only page; `{ password: true }` also
    * asks a user who has a password for it, as hosted AuthKit does. See `InteractiveAuthOptions`.
@@ -143,6 +151,7 @@ export async function createEmulator(options: EmulatorOptions = {}): Promise<Emu
     apiKeys,
     issuer: options.issuer,
     signingKey: options.signingKey,
+    authkitDomain: options.authkitDomain,
   });
 
   // Normalized here so a malformed host fails at startup instead of never matching a request.

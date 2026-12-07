@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'bun:test';
 import { createServer } from '../../core/index.js';
 import { seedFromConfig, workosPlugin } from '../index.js';
@@ -9,11 +10,12 @@ const headers = { Authorization: 'Bearer sk_test_default', 'Content-Type': 'appl
 const user = { id: 'user_12345', email: 'marcelina.davis@example.com' };
 const json = (res: Response) => res.json() as Promise<any>;
 
-function createTestApp() {
+function createTestApp(authkitDomain?: string) {
   const server = createServer(workosPlugin, {
     port: 0,
     baseUrl,
     apiKeys: { sk_test_default: { environment: 'test' } },
+    authkitDomain,
   });
   seedFromConfig(server.store, baseUrl, {
     connectApplications: [
@@ -61,11 +63,11 @@ describe('Standalone Connect', () => {
     expect(id).toMatch(/^ext_auth_[0-9A-HJKMNP-TV-Z]{26}$/);
     return id;
   };
-  const complete = (id: string, input: Record<string, unknown> = user) =>
+  const complete = (id: string, input: Record<string, unknown> = user, extra: Record<string, unknown> = {}) =>
     server.app.request('/authkit/oauth2/complete', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ external_auth_id: id, user: input }),
+      body: JSON.stringify({ external_auth_id: id, user: input, ...extra }),
     });
   const issueCode = async () => {
     const id = await mint();
@@ -365,5 +367,107 @@ describe('Standalone Connect', () => {
 
     expect(ws.externalAuthSessions.get(bystanderPending)?.client_id).toBe(bystander.client_id);
     expect((await complete(bystanderPending, { id: 'user_67890', email: 'bystander@example.com' })).status).toBe(200);
+  });
+  // A member of Acme, with the external id our own sign-in would pass to complete.
+  const seedMember = (status: 'active' | 'pending' = 'active') => {
+    seedFromConfig(server.store, baseUrl, {
+      users: [{ email: user.email, password: 'test123' }],
+      organizations: [{ name: 'Acme', memberships: [{ email: user.email }] }],
+    });
+    const member = ws.users.findOneBy('email', user.email)!;
+    ws.users.update(member.id, { external_id: user.id });
+    const org = ws.organizations.findOneBy('name', 'Acme')!;
+    const membership = ws.organizationMemberships.findOneBy('user_id', member.id)!;
+    ws.organizationMemberships.update(membership.id, { status });
+    return { member, org };
+  };
+  const challengeFor = (verifier: string) => createHash('sha256').update(verifier).digest('base64url');
+
+  it('carries the organization named on complete into org_id, with client_id and sid', async () => {
+    const { member, org } = seedMember();
+    const id = await mint();
+    const res = await complete(id, user, { organization_id: org.id });
+    expect(res.status).toBe(200);
+    const redirect = await server.app.request((await json(res)).redirect_uri);
+    const code = new URL(redirect.headers.get('location')!).searchParams.get('code')!;
+    expect(ws.authCodes.findOneBy('code', code)?.organization_id).toBe(org.id);
+    const claims = server.jwt.verify((await json(await exchange(code))).access_token);
+    expect(claims.sub).toBe(member.id);
+    expect(claims.org_id).toBe(org.id);
+    expect(claims.client_id).toBe('client_standalone');
+    expect(claims.sid).toMatch(/^consent_/);
+  });
+
+  it('refuses an organization the user is not an active member of, before writing anything', async () => {
+    const { org } = seedMember('pending');
+    const cases: [Record<string, unknown>, Record<string, unknown>, number, string][] = [
+      [user, { organization_id: org.id }, 400, 'organization_membership_not_found'],
+      [
+        { id: 'newcomer', email: 'newcomer@example.com' },
+        { organization_id: org.id },
+        400,
+        'organization_membership_not_found',
+      ],
+      [user, { organization_id: 'org_unknown' }, 404, 'not_found'],
+      [user, { organization_id: '' }, 422, 'unprocessable_entity'],
+    ];
+    for (const [input, extra, status, code] of cases) {
+      const id = await mint();
+      const res = await complete(id, input, extra);
+      expect(res.status).toBe(status);
+      expect((await json(res)).code).toBe(code);
+      expect(ws.externalAuthSessions.get(id)?.completed_at).toBeNull();
+    }
+    expect(ws.users.findOneBy('external_id', 'newcomer')).toBeUndefined();
+  });
+
+  it('binds the code to the PKCE challenge sent to authorize', async () => {
+    const verifier = 'a'.repeat(43);
+    const res = await authorize({ code_challenge: challengeFor(verifier), code_challenge_method: 'S256' });
+    const id = new URL(res.headers.get('location')!).searchParams.get('external_auth_id')!;
+    const redirect = await server.app.request((await json(await complete(id))).redirect_uri);
+    const code = new URL(redirect.headers.get('location')!).searchParams.get('code')!;
+    for (const params of [{}, { code_verifier: 'b'.repeat(43) }] as Record<string, string>[]) {
+      const refused = await exchange(code, params);
+      expect(refused.status).toBe(400);
+      expect((await json(refused)).error).toBe('invalid_grant');
+    }
+    expect((await exchange(code, { code_verifier: verifier })).status).toBe(200);
+  });
+
+  it('refuses a PKCE challenge without S256', async () => {
+    for (const method of [undefined, 'plain']) {
+      const res = await authorize({ code_challenge: 'abc', ...(method ? { code_challenge_method: method } : {}) });
+      expect(res.status).toBe(400);
+      expect((await json(res)).error).toBe('invalid_request');
+    }
+    expect(ws.externalAuthSessions.all()).toHaveLength(0);
+  });
+
+  it('serves authorization server metadata without an API key', async () => {
+    const res = await server.app.request('/.well-known/oauth-authorization-server');
+    expect(res.status).toBe(200);
+    const metadata = await json(res);
+    expect(metadata.issuer).toBe(baseUrl);
+    expect(metadata.authorization_endpoint).toBe(`${baseUrl}/oauth2/authorize`);
+    expect(metadata.token_endpoint).toBe(`${baseUrl}/oauth2/token`);
+    expect(metadata.jwks_uri).toBe(`${baseUrl}/oauth2/jwks`);
+    expect(metadata.code_challenge_methods_supported).toEqual(['S256']);
+    expect(metadata.registration_endpoint).toBeUndefined();
+  });
+
+  it('puts the browser redirect, the metadata and the code-exchange issuer on the AuthKit domain', async () => {
+    const authkitDomain = 'https://auth.example.test';
+    server = createTestApp(`${authkitDomain}/`);
+    ws = getWorkOSStore(server.store);
+    const metadata = await json(await server.app.request('/.well-known/oauth-authorization-server'));
+    expect(metadata.issuer).toBe(authkitDomain);
+    expect(metadata.authorization_endpoint).toBe(`${authkitDomain}/oauth2/authorize`);
+    const { redirect_uri } = await json(await complete(await mint()));
+    expect(new URL(redirect_uri).origin).toBe(authkitDomain);
+    const local = new URL(redirect_uri);
+    const redirect = await server.app.request(local.pathname + local.search);
+    const code = new URL(redirect.headers.get('location')!).searchParams.get('code')!;
+    expect(server.jwt.verify((await json(await exchange(code))).access_token).iss).toBe(authkitDomain);
   });
 });

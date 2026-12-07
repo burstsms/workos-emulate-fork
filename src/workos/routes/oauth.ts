@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { Context } from 'hono';
-import { type RouteContext, OauthApiError, generateUlid } from '../../core/index.js';
+import { type RouteContext, OauthApiError, generateId, generateUlid } from '../../core/index.js';
 import { getWorkOSStore } from '../store.js';
 import { assertAllowedRedirectUri, expiresIn, isExpired } from '../helpers.js';
 
@@ -39,6 +40,7 @@ interface TokenParams {
   scope?: string;
   code?: string;
   redirectUri?: string;
+  codeVerifier?: string;
 }
 
 /**
@@ -99,7 +101,13 @@ async function readTokenParams(c: Context): Promise<TokenParams> {
     scope: str(raw.scope),
     code: str(raw.code),
     redirectUri: str(raw.redirect_uri),
+    codeVerifier: str(raw.code_verifier),
   };
+}
+
+/** RFC 7636 S256: the verifier's SHA-256, base64url without padding. */
+function verifiesChallenge(verifier: string | undefined, challenge: string): boolean {
+  return !!verifier && createHash('sha256').update(verifier).digest('base64url') === challenge;
 }
 
 export function oauthRoutes(ctx: RouteContext): void {
@@ -109,12 +117,23 @@ export function oauthRoutes(ctx: RouteContext): void {
   // Standalone Connect's browser entry point. Like /oauth2/token, this route is
   // hand-authored because the public spec only describes the server-side completion.
   app.get('/oauth2/authorize', (c) => {
-    const { client_id: clientId, redirect_uri: redirectUri, response_type: responseType, state } = c.req.query();
+    const {
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: responseType,
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: codeChallengeMethod,
+    } = c.req.query();
     if (!clientId || !redirectUri) {
       throw new OauthApiError(400, 'invalid_request', 'client_id and redirect_uri are required.');
     }
     if (responseType !== 'code') {
       throw new OauthApiError(400, 'unsupported_response_type', 'response_type must be code.');
+    }
+    // AuthKit supports S256 only, and a challenge without its method is refused rather than assumed.
+    if (codeChallenge && codeChallengeMethod !== 'S256') {
+      throw new OauthApiError(400, 'invalid_request', 'code_challenge_method must be S256.');
     }
     const application = ws.connectApplications.findOneBy('client_id', clientId);
     if (!application) throw new OauthApiError(400, 'invalid_client', 'Invalid client ID.');
@@ -135,13 +154,16 @@ export function oauthRoutes(ctx: RouteContext): void {
       completed_at: null,
       redeemed_at: null,
       user_id: null,
+      organization_id: null,
+      code_challenge: codeChallenge || null,
+      code_challenge_method: codeChallenge ? 'S256' : null,
     });
     login.searchParams.set('external_auth_id', session.id);
     return c.redirect(login.toString(), 302);
   });
 
   app.post('/oauth2/token', async (c) => {
-    const { grantType, clientId, clientSecret, scope, code, redirectUri } = await readTokenParams(c);
+    const { grantType, clientId, clientSecret, scope, code, redirectUri, codeVerifier } = await readTokenParams(c);
 
     if (grantType !== 'client_credentials' && grantType !== 'authorization_code') {
       throw new OauthApiError(
@@ -186,6 +208,9 @@ export function oauthRoutes(ctx: RouteContext): void {
       ) {
         throw new OauthApiError(400, 'invalid_grant', 'The authorization code has expired or is invalid.');
       }
+      if (authCode.code_challenge && !verifiesChallenge(codeVerifier, authCode.code_challenge)) {
+        throw new OauthApiError(400, 'invalid_grant', 'The code_verifier does not match the code_challenge.');
+      }
     }
 
     // Grant the requested scopes, defaulting to all of the application's scopes. A
@@ -211,15 +236,18 @@ export function oauthRoutes(ctx: RouteContext): void {
     // Both the audience and tenant come from the stored application, never the caller,
     // so a client can't mint a token for an arbitrary aud or an org it isn't tied to.
     // aud defaults to the client_id; pin `audience` on the app to match production.
+    // A code exchange is the AuthKit OAuth server's token: its own issuer, the client and consent
+    // it was granted through, and the organization the sign-in completed into.
     const accessToken = jwt.sign(
       {
         sub: authCode?.user_id ?? clientId,
         aud: application.audience ?? clientId,
         jti: generateUlid(),
-        org_id: application.organization_id ?? undefined,
+        org_id: authCode?.organization_id ?? application.organization_id ?? undefined,
         scope: granted.join(' '),
+        ...(authCode ? { client_id: clientId, sid: generateId('consent') } : {}),
       },
-      { expiresIn: TOKEN_TTL_SECONDS },
+      { expiresIn: TOKEN_TTL_SECONDS, ...(authCode ? { issuer: ctx.authkitDomain ?? jwt.issuer } : {}) },
     );
 
     if (authCode) ws.authCodes.delete(authCode.id);
@@ -240,4 +268,22 @@ export function oauthRoutes(ctx: RouteContext): void {
   // The M2M authorization server's JWKS. Same signing key as /sso/jwks/:client_id, so a
   // service pointed at the authoritative server's well-known JWKS validates M2M tokens.
   app.get('/oauth2/jwks', (c) => c.json(jwt.getJWKS()));
+
+  // RFC 8414 discovery for MCP clients. Lists only what is served: no registration,
+  // introspection or userinfo, so a client never follows it into a 404.
+  app.get('/.well-known/oauth-authorization-server', (c) => {
+    const base = ctx.authkitDomain ?? ctx.baseUrl;
+    return c.json({
+      issuer: ctx.authkitDomain ?? jwt.issuer,
+      authorization_endpoint: `${base}/oauth2/authorize`,
+      token_endpoint: `${base}/oauth2/token`,
+      jwks_uri: `${base}/oauth2/jwks`,
+      response_types_supported: ['code'],
+      response_modes_supported: ['query'],
+      grant_types_supported: ['authorization_code', 'client_credentials'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+      scopes_supported: ['openid', 'profile', 'email', 'offline_access'],
+    });
+  });
 }

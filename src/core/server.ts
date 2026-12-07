@@ -30,6 +30,8 @@ export interface ServerOptions {
   issuer?: string;
   /** Pinned RSA signing key, keeping the JWKS stable across restarts. */
   signingKey?: SigningKeyOptions;
+  /** See EmulatorOptions.authkitDomain. */
+  authkitDomain?: string;
 }
 
 export function createServer(plugin: ServicePlugin, options: ServerOptions = {}) {
@@ -46,7 +48,8 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
   // Mutable so createEmulator can reassign it to the actual bound URL after listen() resolves
   // an ephemeral port (port: 0). Route handlers read `ctx.baseUrl` per-request rather than
   // destructuring it, so a post-bind reassignment takes effect for them.
-  const ctx: RouteContext = { app, store, jwt, baseUrl };
+  const authkitDomain = options.authkitDomain?.replace(/\/+$/, '') || undefined;
+  const ctx: RouteContext = { app, store, jwt, baseUrl, authkitDomain };
 
   const apiKeys: ApiKeyMap = options.apiKeys ?? {
     sk_test_default: { environment: 'test' },
@@ -78,6 +81,8 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
     '/user_management/authorize/device/verify',
     '/user_management/authenticate',
     '/user_management/sessions/logout',
+    // RFC 8414 discovery for the AuthKit OAuth server; an MCP client reads it before it holds a credential.
+    '/.well-known/oauth-authorization-server',
   ]);
 
   // /oauth2/* is the M2M authorization server: the token endpoint authenticates by

@@ -15,6 +15,7 @@ interface CliArgs {
   signingKey?: string;
   kid?: string;
   issuer?: string;
+  authkitDomain?: string;
   redirectHosts?: string[];
   json: boolean;
   help: boolean;
@@ -32,7 +33,8 @@ const VALUE_FLAGS = [
   ['--signing-key', 'signingKey'],
   ['--kid', 'kid'],
   ['--issuer', 'issuer'],
-] as const satisfies ReadonlyArray<readonly [string, 'signingKey' | 'kid' | 'issuer']>;
+  ['--authkit-domain', 'authkitDomain'],
+] as const satisfies ReadonlyArray<readonly [string, 'signingKey' | 'kid' | 'issuer' | 'authkitDomain']>;
 
 function printHelp(): void {
   console.log(`Usage: workos-emulate [options]
@@ -52,6 +54,11 @@ Options:
   --issuer <url>      Base the "iss" claim is built from (default: the emulator's own URL).
                       An AuthKit token carries <url>/user_management/<client_id>, as
                       production does; M2M, SSO and widget tokens carry <url> itself.
+  --authkit-domain <url>
+                      Public base URL of the AuthKit OAuth server: what
+                      /.well-known/oauth-authorization-server advertises, the "iss" of
+                      authorization-code access tokens, and the base of the Standalone Connect
+                      completion redirect (default: the emulator's own URL).
   --redirect-hosts <hosts>
                       Comma-separated hosts a redirect_uri may point at, on top of localhost
                       (always allowed). Use for test environments with production-like
@@ -70,6 +77,7 @@ Environment:
   WORKOS_EMULATE_SIGNING_KEY=<path>     Same as --signing-key
   WORKOS_EMULATE_KID=<id>               Same as --kid
   WORKOS_EMULATE_ISSUER=<url>           Same as --issuer
+  WORKOS_EMULATE_AUTHKIT_DOMAIN=<url>   Same as --authkit-domain
   WORKOS_EMULATE_REDIRECT_HOSTS=<hosts> Same as --redirect-hosts
   NO_UPDATE_NOTIFIER=1                  Disable update checks
   WORKOS_EMULATE_DISABLE_UPDATE_CHECK=1 Disable update checks
@@ -283,6 +291,7 @@ async function main(): Promise<void> {
   const signingKeyPath = argv.signingKey ?? process.env.WORKOS_EMULATE_SIGNING_KEY;
   const kid = argv.kid ?? process.env.WORKOS_EMULATE_KID;
   const issuer = argv.issuer ?? process.env.WORKOS_EMULATE_ISSUER;
+  const authkitDomain = argv.authkitDomain ?? process.env.WORKOS_EMULATE_AUTHKIT_DOMAIN;
   const allowedRedirectHosts = argv.redirectHosts ?? splitHosts(process.env.WORKOS_EMULATE_REDIRECT_HOSTS ?? '');
 
   const emulator = await createEmulator({
@@ -290,6 +299,7 @@ async function main(): Promise<void> {
     hostname: argv.host,
     seed: seedConfig,
     issuer,
+    authkitDomain,
     signingKey: signingKeyPath || kid ? { privateKey: readSigningKey(signingKeyPath), kid } : undefined,
     allowedRedirectHosts,
     interactiveAuth: argv.interactivePassword ? { password: true } : argv.interactive,

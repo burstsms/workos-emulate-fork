@@ -6,7 +6,14 @@ import {
   parseJsonBody,
   validationError,
 } from '../../core/index.js';
-import { assertAllowedRedirectUri, expiresIn, findUserByEmail, isEmailShaped, isExpired } from '../helpers.js';
+import {
+  assertAllowedRedirectUri,
+  expiresIn,
+  findUserByEmail,
+  isEmailShaped,
+  isExpired,
+  liveMembershipFor,
+} from '../helpers.js';
 import { getWorkOSStore } from '../store.js';
 import type { WorkOSUser } from '../entities.js';
 
@@ -34,6 +41,13 @@ export function standaloneConnectRoutes(ctx: RouteContext): void {
     const email = (input.email as string).trim();
     if (!isEmailShaped(email)) {
       throw new WorkOSApiError(400, 'Invalid email address', 'invalid_email');
+    }
+
+    const organizationId = body.organization_id;
+    if (organizationId !== undefined && (typeof organizationId !== 'string' || !organizationId.trim())) {
+      throw validationError('organization_id must be a non-empty string', [
+        { field: 'organization_id', code: 'invalid' },
+      ]);
     }
 
     const profile: Partial<Pick<WorkOSUser, 'name' | 'first_name' | 'last_name' | 'metadata'>> = {};
@@ -74,6 +88,19 @@ export function standaloneConnectRoutes(ctx: RouteContext): void {
     if (emailOwner && emailOwner.id !== existing?.id) {
       throw new WorkOSApiError(400, 'Email belongs to another user', 'email_not_available');
     }
+    // "The user must be an active member of it": checked before the user is written, so a refused
+    // completion leaves no user behind. A user created here has no membership yet.
+    if (organizationId !== undefined) {
+      if (!ws.organizations.get(organizationId)) throw notFound('Organization');
+      const membership = existing && liveMembershipFor(ws, organizationId, existing.id);
+      if (membership?.status !== 'active') {
+        throw new WorkOSApiError(
+          400,
+          'User is not an active member of the organization',
+          'organization_membership_not_found',
+        );
+      }
+    }
     // Collection hooks emit user.created/user.updated; omitted profile fields survive an update.
     const user = existing
       ? ws.users.update(existing.id, { ...profile, email, email_verified: true })!
@@ -93,10 +120,15 @@ export function standaloneConnectRoutes(ctx: RouteContext): void {
           impersonator: null,
           ...profile,
         });
-    ws.externalAuthSessions.update(session.id, { user_id: user.id, completed_at: new Date().toISOString() });
+    ws.externalAuthSessions.update(session.id, {
+      user_id: user.id,
+      organization_id: organizationId ?? null,
+      completed_at: new Date().toISOString(),
+    });
 
-    // Read baseUrl at request time so an ephemeral-port server returns its bound address.
-    const redirect = new URL(`${ctx.baseUrl}/oauth2/authorize/complete`);
+    // The browser follows this, so it is on the AuthKit domain. Read at request time so an
+    // ephemeral-port server returns its bound address.
+    const redirect = new URL(`${ctx.authkitDomain ?? ctx.baseUrl}/oauth2/authorize/complete`);
     redirect.searchParams.set('external_auth_id', session.id);
     return c.json({ redirect_uri: redirect.toString() });
   });
@@ -117,15 +149,15 @@ export function standaloneConnectRoutes(ctx: RouteContext): void {
     const redirect = new URL(session.redirect_uri);
     const authCode = ws.authCodes.insert({
       user_id: session.user_id,
-      organization_id: null,
+      organization_id: session.organization_id,
       code: generateId('auth_code'),
       redirect_uri: session.redirect_uri,
       client_id: session.client_id,
       expires_at: expiresIn(10),
       auth_method: 'external_auth',
       step_up_method: null,
-      code_challenge: null,
-      code_challenge_method: null,
+      code_challenge: session.code_challenge,
+      code_challenge_method: session.code_challenge_method,
     });
     ws.externalAuthSessions.update(session.id, { redeemed_at: new Date().toISOString() });
     redirect.searchParams.set('code', authCode.code);

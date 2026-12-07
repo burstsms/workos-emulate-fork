@@ -8,6 +8,8 @@ export interface RouteContext {
   store: Store;
   jwt: JWTManager;
   baseUrl: string;
+  /** Public base of the AuthKit OAuth server (`--authkit-domain`); `baseUrl` when unset. */
+  authkitDomain?: string;
 }
 
 export interface ServicePlugin {
